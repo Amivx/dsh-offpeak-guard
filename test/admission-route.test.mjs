@@ -12,6 +12,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import './isolated-home.mjs';
 
 // guard 的数据目录由 DSH_HOME 决定：指向临时目录，避免测试写用户的 state.json。
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'opg-admission-'));
@@ -59,6 +60,7 @@ function mount({ connection } = {}) {
     connection,
     webServer: {
       register(spec) {
+        assert.equal(spec.auth, 'required');
         handler = spec.handler;
         return () => {};
       },
@@ -80,9 +82,9 @@ function mount({ connection } = {}) {
   return handler;
 }
 
-async function call(handler, { connection, ...reqOptions } = {}) {
+async function call(handler, { peer, ...reqOptions } = {}) {
   const { res, state } = fakeRes();
-  await handler(fakeReq(reqOptions), res);
+  await handler(fakeReq(reqOptions), res, peer);
   return state;
 }
 
@@ -149,4 +151,44 @@ test('准入先于体积检查：超限请求在未认证时仍是 403', async (
   const handler = mount({ connection: { requestRejection: () => 401 } });
   const state = await call(handler, { body: 'x'.repeat(64 * 1024 + 1) });
   assert.equal(state.status, 401);
+});
+
+test('0.3 requires a live owner peer and never overrides a legacy rejection', async () => {
+  const handler = mount({ connection: {} });
+  const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  for (const invalid of [undefined, {}, { principal: peer.principal },
+    { ...peer, signal: AbortSignal.abort() }, { ...peer, principal: { kind: 'guest' } }]) {
+    assert.equal((await call(handler, { peer: invalid })).status, 403);
+  }
+  const legacy = mount({ connection: { requestRejection: () => 401 } });
+  assert.equal((await call(legacy, { peer })).status, 401);
+  const body = JSON.stringify({ action: 'pauseMode', mode: 'pause-now' });
+  assert.equal((await call(handler, { peer, body })).status, 200);
+});
+
+test('unload releases the route, tools, timer and agent listeners before reload', (t) => {
+  const live = new Set();
+  const track = (key) => {
+    assert.ok(!live.has(key));
+    live.add(key);
+    return () => live.delete(key);
+  };
+  t.mock.method(globalThis, 'setInterval', () => track('timer'));
+  t.mock.method(globalThis, 'clearInterval', (dispose) => dispose());
+  const cleanup = [];
+  const ctx = {
+    get: () => undefined,
+    on: track,
+    inject: (deps, cb) => { if (deps.includes('webServer')) cb(ctx); },
+    effect: (fn) => cleanup.push(fn()),
+    tools: { register: (tool) => track(tool.name) },
+    webServer: { register: (route) => track(route.path) },
+    connection: {},
+  };
+  for (let i = 0; i < 2; i++) {
+    apply(ctx, { enabled: false, holidaySource: 'builtin' });
+    assert.equal(live.size, 9);
+    for (const dispose of cleanup.splice(0).reverse()) dispose();
+    assert.equal(live.size, 0);
+  }
 });

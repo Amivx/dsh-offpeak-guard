@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import './isolated-home.mjs';
+import { createOffpeakTools } from '../lib/tools.js';
 
 const { createGuard } = await import('../lib/guard.js');
 
@@ -18,9 +20,12 @@ const OTHER = 'session-other';
 function makeContext(prompts, options = {}) {
   return {
     get(name) {
+      if (name === 'agents') return options.agents;
+      if (name === 'subagents') return options.subagents;
       if (name === 'sessionController') {
         return {
-          async prompt(request) {
+          async prompt(request, signal) {
+            options.onPrompt?.(signal);
             if (options.promptError !== undefined) throw new Error(options.promptError);
             prompts.push(request);
             return { ok: true };
@@ -54,7 +59,7 @@ function makeGuard(options = {}) {
   };
   writeFileSync(join(dataDir, 'state.json'), JSON.stringify(state), 'utf8');
   const prompts = [];
-  const guard = createGuard(makeContext(prompts, options), { enabled: false });
+  const guard = createGuard(makeContext(prompts, options), { enabled: false, ...options.config });
   return {
     guard,
     prompts,
@@ -226,5 +231,49 @@ test('runDuePlans 在 prompt 失败时标记 failed', async () => {
     assert.match(state.plans[0].error, /prompt failed/);
   } finally {
     scope.cleanup();
+  }
+});
+
+test('tool execution forwards cancellation to the session controller', async () => {
+  const controller = new AbortController();
+  let received;
+  const scope = makeGuard({ onPrompt: (signal) => { received = signal; } });
+  try {
+    const tools = createOffpeakTools(scope.guard);
+    assert.deepEqual(tools.map((tool) => tool.isConcurrencySafe()), [true, false, false]);
+    const tool = tools.find((item) => item.name === 'offpeak_guard');
+    const exec = { agent: { id: CALLER }, signal: controller.signal };
+    await scope.guard.addPlan({ prompt: 'test', sessionId: CALLER, createdBySessionId: CALLER });
+    await tool.execute({ action: 'run_plans_now' }, exec);
+    assert.equal(received, controller.signal);
+    controller.abort();
+    await assert.rejects(tool.execute({ action: 'run_plans_now' }, exec), { name: 'AbortError' });
+  } finally {
+    scope.cleanup();
+  }
+});
+
+test('a running descendant defers parent cancellation on both host APIs', async (t) => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-14T02:00:00Z'));
+  const agent = {
+    id: CALLER,
+    status: 'running',
+    session: {
+      header: { cwd: process.cwd() },
+      requestHeader: () => ({ config: { provider: 'deepseek', model: 'deepseek-flash' } }),
+    },
+  };
+  for (const method of ['listChildren', 'listDescendants']) {
+    const scope = makeGuard({
+      config: { enabled: true, preset: 'custom', peakWeekdays: [1], peakWindows: [{ start: '09:00', end: '12:00' }] },
+      agents: { list: () => [agent] },
+      subagents: { [method]: async (id) => id === CALLER ? [{ id: OTHER, activity: 'running' }] : [] },
+    });
+    try {
+      const [item] = await scope.guard.pauseNow(CALLER);
+      assert.equal(item.status, 'waiting-children', method);
+    } finally {
+      scope.cleanup();
+    }
   }
 });

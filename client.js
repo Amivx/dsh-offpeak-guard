@@ -301,6 +301,8 @@ window.__ModuleLoader__.load({
           if (sharedStatus.listeners.size === 0 && sharedStatus.timer !== null) {
             clearInterval(sharedStatus.timer);
             sharedStatus.timer = null;
+            sharedStatus.ctx = null;
+            sharedStatus.reloadQueued = false;
           }
         };
       }, []);
@@ -756,7 +758,10 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
         let alive = true;
         (async () => {
           try {
-            const result = await ctx.remote.session.modelCatalog();
+            const remote = ctx.remote;
+            const result = typeof remote.models?.catalog === 'function'
+              ? await remote.models.catalog()
+              : await remote.session.modelCatalog();
             const list = result?.value?.groups ?? result?.groups ?? [];
             if (alive && Array.isArray(list)) setGroups(list);
           } catch {

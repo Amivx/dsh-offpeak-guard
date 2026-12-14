@@ -187,25 +187,17 @@ function sendJson(res, status, payload) {
 /**
  * 设置路由的准入栅栏。
  *
- * `connection.requestRejection` 是宿主唯一的本机接口准入点：它同时做 Host/Origin
- * 校验（挡 DNS rebinding 和跨站请求）与浏览器令牌鉴权（挡没登录的本机网页）。
- * 没有它，本机任意网页都能改会话豁免、峰谷规则和暂停方式。
- *
- * 拿不到 `connection`、或它自己抛错时一律拒绝（失败关闭），不退回到只检查
- * Host/Origin/回环地址——那条路挡不住别的网页。
+ * DSH 0.2 checks headers here. In 0.3 the web server authenticates before
+ * dispatch. Only a live owner may change host-wide settings.
  */
-export function admissionRejection(ctx, req) {
-  let connection;
+export function admissionRejection(ctx, req, peer) {
   try {
-    connection = Reflect.get(ctx, 'connection');
-  } catch {
-    return 403;
-  }
-  if (connection === undefined || connection === null || typeof connection.requestRejection !== 'function') {
-    return 403;
-  }
-  try {
-    return connection.requestRejection({ headers: req.headers }) ?? undefined;
+    const connection = Reflect.get(ctx, 'connection');
+    if (!connection) return 403;
+    if (typeof connection.requestRejection === 'function') {
+      return connection.requestRejection({ headers: req.headers }) ?? undefined;
+    }
+    return peer?.principal?.kind === 'owner' && peer.signal?.aborted === false ? undefined : 403;
   } catch {
     return 403;
   }
@@ -250,9 +242,10 @@ export function apply(ctx, rawConfig = {}) {
         webCtx.webServer.register({
           kind: 'prefix',
           path: '/plugins/dsh-offpeak-guard',
-          async handler(req, res) {
+          auth: 'required',
+          async handler(req, res, peer) {
             try {
-              const rejection = admissionRejection(webCtx, req);
+              const rejection = admissionRejection(webCtx, req, peer);
               if (rejection !== undefined) {
                 sendJson(res, rejection, { ok: false, error: 'unauthorized' });
                 return;
