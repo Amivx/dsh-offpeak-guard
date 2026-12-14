@@ -21,6 +21,7 @@ function makeContext(prompts, options = {}) {
   return {
     get(name) {
       if (name === 'agents') return options.agents;
+      if (name === 'llm') return options.llm;
       if (name === 'subagents') return options.subagents;
       if (name === 'sessionController') {
         return {
@@ -275,5 +276,30 @@ test('a running descendant defers parent cancellation on both host APIs', async 
     } finally {
       scope.cleanup();
     }
+  }
+});
+
+test('read-only status forwards the execution signal and does not publish files', async () => {
+  let received;
+  const scope = makeGuard({
+    agents: { list: () => [{
+      id: CALLER, status: 'running', session: {
+        header: { cwd: process.cwd() },
+        requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+      },
+    }] },
+    llm: { async resolveModelInfo(provider, model, signal) {
+      received = signal;
+      return { id: model, name: 'Model' };
+    } },
+  });
+  try {
+    const signal = new AbortController().signal;
+    const [status] = createOffpeakTools(scope.guard);
+    await status.execute({}, { agent: { id: CALLER }, signal });
+    assert.equal(received, signal);
+    assert.throws(() => readFileSync(scope.guard.statusFile), { code: 'ENOENT' });
+  } finally {
+    scope.cleanup();
   }
 });

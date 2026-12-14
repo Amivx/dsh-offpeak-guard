@@ -181,3 +181,12 @@ test('formatDuration 的人话输出', () => {
   assert.equal(formatDuration(2 * 60 * 60_000 + 13 * 60_000), '2小时13分');
   assert.equal(formatDuration(26 * 60 * 60_000), '1天2小时');
 });
+
+test('invalid zones and inherited preset names fall back and continuous windows have one end', () => {
+  assert.equal(resolveRules({ preset: 'constructor', timezone: 'Invalid/Zone' }).timezone, 'Asia/Shanghai');
+  const custom = resolveRules({ preset: 'custom', peakWindows: [
+    { start: '09:00', end: '10:00' }, { start: '09:30', end: '11:00' }, { start: '11:00', end: '12:00' },
+  ] });
+  const desc = describeWindow(bj('2026-11-05T09:15:00'), custom);
+  assert.equal(desc.next.at, bj('2026-11-05T12:00:00'));
+});

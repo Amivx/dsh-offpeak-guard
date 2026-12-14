@@ -8,7 +8,7 @@
  *   - 请求体超过 64 KiB 返回 413。
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -54,7 +54,7 @@ function fakeRes() {
 }
 
 /** 用最小 Context 跑 apply，返回真正的路由 handler。 */
-function mount({ connection } = {}) {
+function mount({ connection, services = {} } = {}) {
   let handler;
   const webCtx = {
     connection,
@@ -71,7 +71,7 @@ function mount({ connection } = {}) {
     },
   };
   const ctx = {
-    get: () => undefined,
+    get: (name) => services[name],
     inject: (deps, cb) => cb(webCtx),
     // 不启动 tick loop 与工具注册：本测试只关心路由。
     effect: () => () => {},
@@ -191,4 +191,66 @@ test('unload releases the route, tools, timer and agent listeners before reload'
     for (const dispose of cleanup.splice(0).reverse()) dispose();
     assert.equal(live.size, 0);
   }
+});
+
+test('live owner actions publish actual session keys, rules, settings and edited held messages', async () => {
+  const dir = join(process.env.DSH_HOME, 'offpeak-guard');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({
+    interrupted: [{ id: 'wait', sessionId: 's2', status: 'waiting-children' }],
+    heldMessages: ['edit', 'delete'].map((id) => ({
+      id, sessionId: 's1', status: 'held', content: [{ type: 'text', text: 'old' }],
+    })),
+  }));
+  const agents = ['s1', 's2'].map((id) => ({
+    id, status: 'idle', session: { header: { id, cwd: 'C:/test' },
+      requestHeader: () => ({ config: { provider: 'p', model: 'same' } }) },
+  }));
+  const handler = mount({ connection: {}, services: { agents: { list: () => agents } } });
+  const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  const status = () => JSON.parse(readFileSync(join(dir, 'status.json')));
+  const post = async (body, expected = 200) => {
+    const response = await call(handler, { peer, body: JSON.stringify(body) });
+    assert.equal(response.status, expected, response.body);
+    return JSON.parse(response.body).result;
+  };
+  await post({ action: 'exempt', sessionId: 's2', exempt: true });
+  assert.equal(status().sessions.s2.id, 'same');
+  assert.equal(status().sessions.s2.exempt, true);
+  assert.equal(status().sessions.s1.exempt, false);
+  assert.equal(status().counts.waiting, 0);
+  assert.deepEqual(status().exemptSessions.map((item) => item.sessionId), ['s2']);
+  await post({ action: 'unexempt', sessionId: 's2' });
+  assert.equal(status().sessions.s2.exempt, false);
+  const rule = { action: 'model', provider: 'p', model: 'same' };
+  assert.deepEqual(await post({ ...rule, peakPriced: false }), { key: 'p/same', value: false });
+  await post({ ...rule, peakPriced: true });
+  assert.equal(status().sessions.s1.peakPriced, true);
+  await post({ ...rule, peakPriced: null });
+  assert.deepEqual(status().modelRules, {});
+  await post({ action: 'pauseMode', mode: 'finish-turn' });
+  await post({ action: 'holdMessages', enabled: false });
+  assert.equal(status().pauseMode, 'finish-turn');
+  assert.equal(status().holdMessages, false);
+  await post({ action: 'held:update', id: 'edit', sessionId: 's1', text: 'changed' });
+  await post({ action: 'held:delete', id: 'delete', sessionId: 's1' });
+  assert.equal(status().heldMessages.length, 1);
+  assert.equal(status().heldMessages[0].content[0].text, 'changed');
+  for (const body of [{ action: 'exempt', sessionId: '' }, { action: 'exempt', sessionId: 1 },
+    { action: 'pauseMode' }, { action: 'holdMessages', enabled: 'false' }, rule,
+    { action: 'held:update', sessionId: 's1', id: 'edit' }]) await post(body, 400);
+});
+
+test('owner revoked while the body is streaming cannot mutate settings', async () => {
+  const controller = new AbortController();
+  const peer = { principal: { kind: 'owner' }, signal: controller.signal };
+  const handler = mount({ connection: {} });
+  const req = fakeReq();
+  req[Symbol.asyncIterator] = async function* () {
+    yield Buffer.from(JSON.stringify({ action: 'holdMessages', enabled: true }));
+    controller.abort();
+  };
+  const { res, state } = fakeRes();
+  await handler(req, res, peer);
+  assert.equal(state.status, 403);
 });

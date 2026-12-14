@@ -257,45 +257,60 @@ export function apply(ctx, rawConfig = {}) {
                 return;
               }
               const body = await readJsonBody(req);
+              if (peer?.signal?.aborted) {
+                sendJson(res, 403, { ok: false, error: 'unauthorized' });
+                return;
+              }
+              const requiredString = (field) => {
+                const value = body?.[field];
+                if (typeof value !== 'string' || !value.trim()) throw new Error('Invalid ' + field);
+                return value;
+              };
+              const requiredBoolean = (field) => {
+                if (typeof body?.[field] !== 'boolean') throw new Error('Invalid ' + field);
+                return body[field];
+              };
               if (body.action === 'held:update') {
+                if (typeof body.text !== 'string') throw new Error('Invalid text');
                 const result = await guard.updateHeld(
-                  String(body.sessionId || ''),
-                  String(body.id || ''),
-                  String(body.text ?? ''),
+                  requiredString('sessionId'),
+                  requiredString('id'),
+                  body.text,
                 );
                 sendJson(res, 200, { ok: true, result });
                 return;
               }
               if (body.action === 'held:delete') {
                 const result = await guard.deleteHeld(
-                  String(body.sessionId || ''),
-                  String(body.id || ''),
+                  requiredString('sessionId'),
+                  requiredString('id'),
                 );
                 sendJson(res, 200, { ok: true, result });
                 return;
               }
               if (body.action === 'exempt' || body.action === 'unexempt') {
-                const exempt = body.action === 'exempt' ? body.exempt === true : false;
-                const result = await guard.setExempt(String(body.sessionId || ''), exempt);
+                const exempt = body.action === 'exempt' && (body.exempt === undefined || requiredBoolean('exempt'));
+                const result = await guard.setExempt(requiredString('sessionId'), exempt);
                 sendJson(res, 200, { ok: true, result });
                 return;
               }
               if (body.action === 'model') {
                 const result = await guard.setModelRule(
-                  String(body.provider || ''),
-                  String(body.model || ''),
-                  body.peakPriced === null || body.peakPriced === undefined ? null : body.peakPriced === true,
+                  requiredString('provider'),
+                  requiredString('model'),
+                  body.peakPriced === null ? null : requiredBoolean('peakPriced'),
                 );
                 sendJson(res, 200, { ok: true, result });
                 return;
               }
               if (body.action === 'pauseMode') {
-                const result = await guard.setPauseMode(body.mode === 'finish-turn' ? 'finish-turn' : 'pause-now');
+                if (!['pause-now', 'finish-turn'].includes(body.mode)) throw new Error('Invalid mode');
+                const result = await guard.setPauseMode(body.mode);
                 sendJson(res, 200, { ok: true, result });
                 return;
               }
               if (body.action === 'holdMessages') {
-                const result = await guard.setHoldMessages(body.enabled === true);
+                const result = await guard.setHoldMessages(requiredBoolean('enabled'));
                 sendJson(res, 200, { ok: true, result });
                 return;
               }

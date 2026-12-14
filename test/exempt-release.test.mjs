@@ -94,3 +94,70 @@ test('豁免会话时立即发送该会话的挂起消息，其它会话不动',
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('concurrent exemptions wait for delivery and cannot edit an in-flight prompt', async (t) => {
+  const root = mkdtempSync(join(process.cwd(), '.tmp-exempt-test-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const dir = join(root, 'offpeak-guard');
+  mkdirSync(dir);
+  const file = join(dir, 'state.json');
+  writeFileSync(file, JSON.stringify({
+    heldMessages: ['a', 'b'].map((sessionId) => ({
+      id: 'held-' + sessionId, sessionId, content: [{ type: 'text', text: sessionId }], status: 'held',
+    })),
+  }));
+  const calls = [];
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const controller = {
+    async prompt(request) {
+      calls.push(request.sessionId);
+      started.resolve();
+      await resume.promise;
+      return { accepted: true };
+    },
+  };
+  const guard = createGuard({ get: (key) => key === 'sessionController' ? controller : undefined });
+  await assert.rejects(guard.setExempt('', true), /sessionId/);
+  const first = guard.setExempt('a', true);
+  await started.promise;
+  await assert.rejects(guard.updateHeld('a', 'held-a', 'late'), /in progress/);
+  await assert.rejects(guard.deleteHeld('a', 'held-a'), /in progress/);
+  const second = guard.setExempt('b', true);
+  await guard.setModelRule('p', 'm', false);
+  resume.resolve();
+  assert.deepEqual((await Promise.all([first, second])).map((entry) => entry.releasedHeld), [1, 1]);
+  assert.deepEqual(calls, ['a', 'b']);
+  const state = JSON.parse(readFileSync(file));
+  assert.equal(state.modelRules['p/m'], false);
+  assert.ok(state.heldMessages.every((entry) => entry.status === 'delivered'));
+});
+
+test('state file shares cold reads and reports write failures without poisoning the queue', async (t) => {
+  const { StateFile, normalizeState } = await import('../lib/store.js');
+  const root = mkdtempSync(join(process.cwd(), '.tmp-exempt-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'state.json');
+  const store = new StateFile(file);
+  writeFileSync(file, '{');
+  await assert.rejects(store.read(), SyntaxError);
+  writeFileSync(file, '{}');
+  const [one, two] = await Promise.all([store.read(), store.read()]);
+  assert.equal(one, two);
+  rmSync(file);
+  mkdirSync(file);
+  await assert.rejects(store.write(one));
+  rmSync(file, { recursive: true });
+  await store.write(two);
+  assert.deepEqual(JSON.parse(readFileSync(file)), two);
+  const plans = Array.from({ length: 121 }, (_, index) => ({
+    id: String(index), createdAt: 121 - index, status: 'done', sessionId: 's',
+  }));
+  assert.equal(normalizeState({ plans }).plans[0].id, '0');
+});

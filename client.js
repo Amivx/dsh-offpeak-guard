@@ -202,7 +202,6 @@ window.__ModuleLoader__.load({
       return {
         snapshot,
         error: sharedStatus.error,
-        refresh: () => loadSharedStatus(ctx, true),
       };
     }
 
@@ -212,7 +211,7 @@ window.__ModuleLoader__.load({
       loadedAt: 0,
       listeners: new Set(),
       timer: null,
-      loading: false,
+      loading: null,
       reloadQueued: false,
       ctx: null,
     };
@@ -236,8 +235,21 @@ window.__ModuleLoader__.load({
         .slice(0, 5);
       for (const sessionId of candidates) {
         try {
-          const result = await remote.workspaceFiles.read(sessionId, `${home}/.dsh/offpeak-guard/status.json`, {});
-          const parsed = JSON.parse(snapshotTextOf(result, t));
+          const path = `${home}/.dsh/offpeak-guard/status.json`;
+          const pages = [];
+          let offset = 1;
+          let version;
+          while (true) {
+            const result = await remote.workspaceFiles.read(sessionId, path, offset === 1 ? {} : { offset });
+            const page = result?.value ?? result;
+            if (offset !== 1 && page?.version !== version) throw new Error(t('statusReadFailed'));
+            pages.push(snapshotTextOf(result, t));
+            if (page?.eof !== false) break;
+            if (page.offset !== offset || !Number.isInteger(page.lines) || page.lines <= 0) throw new Error(t('statusReadFailed'));
+            version = page.version;
+            offset += page.lines;
+          }
+          const parsed = JSON.parse(pages.join('\n'));
           if (parsed !== null && typeof parsed === 'object') return parsed;
         } catch {
           /* 换下一个最近会话再试 */
@@ -254,10 +266,14 @@ window.__ModuleLoader__.load({
       if (ctx === null || ctx === undefined) return;
       if (sharedStatus.loading) {
         if (force) sharedStatus.reloadQueued = true;
-        return;
+        return sharedStatus.loading;
       }
       if (!force && Date.now() - sharedStatus.loadedAt < 2000) return;
-      sharedStatus.loading = true;
+      sharedStatus.loading = readAndNotify(ctx);
+      return sharedStatus.loading;
+    }
+
+    async function readAndNotify(ctx) {
       try {
         const snapshot = await readSharedStatus(ctx);
         if (snapshot !== null) {
@@ -265,7 +281,7 @@ window.__ModuleLoader__.load({
           sharedStatus.error = null;
           sharedStatus.loadedAt = Date.now();
           notifySharedStatus();
-        } else if (sharedStatus.snapshot === null) {
+        } else {
           sharedStatus.error = ctx.locale ? ctx.locale.bind(NS)('statusPending') : 'Status file has not been generated yet';
           notifySharedStatus();
         }
@@ -273,10 +289,10 @@ window.__ModuleLoader__.load({
         sharedStatus.error = String(caught?.message ?? caught);
         notifySharedStatus();
       } finally {
-        sharedStatus.loading = false;
+        sharedStatus.loading = null;
         if (sharedStatus.reloadQueued === true) {
           sharedStatus.reloadQueued = false;
-          void loadSharedStatus(ctx, true);
+          return loadSharedStatus(ctx, true);
         }
       }
     }
@@ -294,8 +310,6 @@ window.__ModuleLoader__.load({
         const listener = () => force((value) => value + 1);
         sharedStatus.listeners.add(listener);
         ensureSharedStatus(ctx);
-        // 面板/状态条重新挂载时强制对齐一次；关闭再打开不会拿到旧副本。
-        if (Date.now() - sharedStatus.loadedAt > 3000) void loadSharedStatus(ctx, true);
         return () => {
           sharedStatus.listeners.delete(listener);
           if (sharedStatus.listeners.size === 0 && sharedStatus.timer !== null) {
@@ -323,8 +337,11 @@ window.__ModuleLoader__.load({
       } catch {
         json = {};
       }
-      if (!response.ok || json.ok === false) throw new Error(json.error ?? `HTTP ${response.status}`);
-      if (sharedStatus.ctx !== null) await loadSharedStatus(sharedStatus.ctx, true);
+      if (!response.ok || json?.ok !== true) throw new Error(json?.error ?? `HTTP ${response.status}`);
+      if (sharedStatus.ctx !== null) {
+        await loadSharedStatus(sharedStatus.ctx, true);
+        if (sharedStatus.error) throw new Error(sharedStatus.error);
+      }
       return json;
     }
 
@@ -332,8 +349,9 @@ window.__ModuleLoader__.load({
       return function Strip(props) {
         const ctx = pluginCtx;
         const t = useLocale(ctx);
-        const { snapshot, error, refresh } = useSnapshot(ctx, props?.sessionId);
+        const { snapshot, error } = useSnapshot(ctx, props?.sessionId);
         const [busy, setBusy] = React.useState(false);
+        const [actionError, setActionError] = React.useState('');
         const [editingHeld, setEditingHeld] = React.useState(null);
         const [heldDraft, setHeldDraft] = React.useState('');
         const [, force] = React.useState(0);
@@ -419,6 +437,7 @@ window.__ModuleLoader__.load({
         return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
       };
       const saveHeld = async (item) => {
+        setActionError('');
         setBusy(true);
         try {
           await postAction({
@@ -427,22 +446,21 @@ window.__ModuleLoader__.load({
             id: item.id,
             text: heldDraft,
           });
-          await refresh();
           setEditingHeld(null);
-        } catch {
-          /* 保留编辑内容，用户可重试 */
+        } catch (caught) {
+          setActionError(String(caught?.message ?? caught));
         } finally {
           setBusy(false);
         }
       };
       const removeHeld = async (item) => {
+        setActionError('');
         setBusy(true);
         try {
           await postAction({ action: 'held:delete', sessionId: currentSessionId, id: item.id });
-          await refresh();
           if (editingHeld === item.id) setEditingHeld(null);
-        } catch {
-          /* 忽略，下一次刷新会恢复 */
+        } catch (caught) {
+          setActionError(String(caught?.message ?? caught));
         } finally {
           setBusy(false);
         }
@@ -546,11 +564,12 @@ window.__ModuleLoader__.load({
               title: currentExempt ? t('unexemptTitle') : t('exemptTitle'),
               onClick: async (event) => {
                 event.stopPropagation();
+                setActionError('');
                 setBusy(true);
                 try {
                   await postAction({ action: 'exempt', sessionId: currentSessionId, exempt: !currentExempt });
-                } catch {
-                  /* 下一次点击重试 */
+                } catch (caught) {
+                  setActionError(String(caught?.message ?? caught));
                 } finally {
                   setBusy(false);
                 }
@@ -561,6 +580,7 @@ window.__ModuleLoader__.load({
         );
       }
 
+      if (actionError || error) children.push(h('span', { key: 'error', role: 'alert' }, actionError || error));
       const bar = h(
         'div',
         {
@@ -759,13 +779,17 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
         (async () => {
           try {
             const remote = ctx.remote;
-            const result = typeof remote.models?.catalog === 'function'
-              ? await remote.models.catalog()
+            // Cordis traces remote.models as a separate service. A direct property
+            // read without injection throws before optional chaining can help.
+            const models = typeof ctx.get === 'function' ? ctx.get('remote.models') : remote.models;
+            const result = typeof models?.catalog === 'function'
+              ? await models.catalog()
               : await remote.session.modelCatalog();
+            if (result?.ok === false) throw new Error(result.error?.message);
             const list = result?.value?.groups ?? result?.groups ?? [];
             if (alive && Array.isArray(list)) setGroups(list);
           } catch {
-            /* 目录不可用时留空 */
+            if (alive) setGroups([]);
           }
         })();
         return () => {
@@ -793,18 +817,20 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
       };
       const modelManaged = (provider, model) => {
         const key = `${provider}/${model}`;
+        if ((snapshot.exemptModels ?? []).includes(model)) return false;
         if (Object.prototype.hasOwnProperty.call(snapshot.modelRules ?? {}, key)) return snapshot.modelRules[key] === true;
+        if (Object.prototype.hasOwnProperty.call(snapshot.modelRules ?? {}, model)) return snapshot.modelRules[model] === true;
         if ((snapshot.peakPricedModels ?? []).length > 0) {
           return snapshot.peakPricedModels.includes(key) || snapshot.peakPricedModels.includes(model);
         }
-        if ((snapshot.exemptModels ?? []).includes(model)) return false;
         const needle = String(snapshot.modelPattern ?? 'deepseek').toLowerCase();
         return model.toLowerCase().includes(needle) || provider.toLowerCase().includes(needle);
       };
-      const sessions = Object.values(snapshot.sessions ?? {}).filter((session) => {
+      // The map key identifies the session. Its value.id identifies the model.
+      const sessions = Object.entries(snapshot.sessions ?? {}).filter(([sessionId, session]) => {
         if (query.trim() === '') return true;
         const needle = query.trim().toLowerCase();
-        return String(session.title ?? '').toLowerCase().includes(needle) || String(session.id).toLowerCase().includes(needle);
+        return String(session.title ?? '').toLowerCase().includes(needle) || sessionId.toLowerCase().includes(needle);
       });
       return h('div', { className: 'opg-panel-shell' }, [
         h('div', { className: 'opg-panel-head', key: 'head' }, [
@@ -880,7 +906,7 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
                           className: 'opg-check',
                           type: 'checkbox',
                           checked: modelManaged(String(group.id), String(model.id)),
-                          disabled: busy !== '',
+                          disabled: busy !== '' || (snapshot.exemptModels ?? []).includes(model.id),
                           onChange: (event) =>
                             post({
                               action: 'model',
@@ -911,19 +937,19 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
             }),
             sessions.length === 0
               ? h('div', { className: 'opg-note', key: 'empty' }, t('noSessions'))
-              : sessions.map((session) =>
-                  h('label', { className: 'opg-row', key: `s:${session.id}` }, [
+              : sessions.map(([sessionId, session]) =>
+                  h('label', { className: 'opg-row', key: `s:${sessionId}` }, [
                     h('input', {
                       className: 'opg-check',
                       type: 'checkbox',
                       checked: session.exempt === true,
                       disabled: busy !== '',
                       onChange: (event) =>
-                        post({ action: 'exempt', sessionId: String(session.id), exempt: event.target.checked }),
+                        post({ action: 'exempt', sessionId, exempt: event.target.checked }),
                     }),
                     h('span', { className: 'opg-row-label' }, [
-                      session.title ?? session.id,
-                      h('span', { className: 'opg-row-sub', key: 'model' }, session.id),
+                      session.title ?? sessionId,
+                      h('span', { className: 'opg-row-sub', key: 'model' }, sessionId),
                     ]),
                   ]),
                 ),
@@ -970,6 +996,7 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
         const t = useLocale(pluginCtx);
         const snapshot = useSharedStatus(pluginCtx);
         const [busy, setBusy] = React.useState(false);
+        const [actionError, setActionError] = React.useState('');
         const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : '';
         if (sessionId === '') return null;
         const exempt = (snapshot?.exemptSessions ?? []).some((item) => item.sessionId === sessionId);
@@ -978,18 +1005,19 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
           {
             type: 'button',
             className: 'opg-row-action',
-            title: exempt ? t('unexemptTitle') : t('exemptTitle'),
+            title: actionError || (exempt ? t('unexemptTitle') : t('exemptTitle')),
             'aria-label': exempt ? t('unexemptTitle') : t('exemptTitle'),
             'aria-pressed': exempt,
             'data-exempt': exempt ? 'true' : undefined,
             disabled: busy,
             onClick: async (event) => {
               event.stopPropagation();
+              setActionError('');
               setBusy(true);
               try {
                 await postAction({ action: 'exempt', sessionId, exempt: !exempt });
-              } catch {
-                /* 状态文件/路由暂不可用时静默，下一次点击重试 */
+              } catch (caught) {
+                setActionError(String(caught?.message ?? caught));
               } finally {
                 setBusy(false);
               }
@@ -1049,7 +1077,7 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
           const onClose = () => setOpen(false);
           dialog.addEventListener('close', onClose);
           return () => dialog.removeEventListener('close', onClose);
-        }, []);
+        }, [snapshot === null]);
         if (snapshot === null) return null;
 
         const phase = snapshot.phase === 'peak' ? 'peak' : 'offpeak';
@@ -1133,7 +1161,7 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
         const Strip = makeStrip(ctx);
         const Clock = makeClock(ctx);
         ctx.effect(() => ctx.locale.register(NS, { zh, en }));
-        ctx.slots.inject('conversation.composer.dock', () =>
+        ctx.effect(() => ctx.slots.inject('conversation.composer.dock', () =>
           ctx.slots.register(
             {
               name: 'conversation.composer.dock',
@@ -1142,8 +1170,8 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
             },
             Strip,
           ),
-        );
-        ctx.slots.inject('sidebar.footer.action', () =>
+        ));
+        ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () =>
           ctx.slots.register(
             {
               name: 'sidebar.footer.action',
@@ -1152,10 +1180,10 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
             },
             Clock,
           ),
-        );
+        ));
         const RowAction = makeRowAction(ctx);
         const Trail = makeTrailing(ctx);
-        ctx.slots.inject('sidebar.workspaces.session.row.action', () =>
+        ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () =>
           ctx.slots.register(
             {
               name: 'sidebar.workspaces.session.row.action',
@@ -1164,8 +1192,8 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
             },
             RowAction,
           ),
-        );
-        ctx.slots.inject('sidebar.session.row.trailing', () =>
+        ));
+        ctx.effect(() => ctx.slots.inject('sidebar.session.row.trailing', () =>
           ctx.slots.register(
             {
               name: 'sidebar.session.row.trailing',
@@ -1174,7 +1202,7 @@ html[data-industrial-acid] .opg-row-action[data-exempt="true"],html[data-industr
             },
             Trail,
           ),
-        );
+        ));
       },
     };
   },
